@@ -51,9 +51,17 @@ launchers.
   that you compare on the two screens.
 - After you pair, the script signs each theme message with the pair key and
   a time. Other devices on the network cannot change your theme.
+- Each signature also includes the sender and a new random number for each
+  connection. Nobody can send a message back to its sender, or use it again
+  on a different connection.
+- The phone signs its first reply to the script. Another device cannot
+  pretend to be your phone.
 - The script refuses a message that is not newer than the last message from
   that phone. It keeps this time when it restarts, so an old message cannot
   change the theme again.
+- When the clock of the phone and the clock of the computer are different,
+  the script corrects the time of a theme from the phone. The newer theme
+  wins all the same.
 - If a phone goes off the wifi, the script closes its connection in
   approximately one minute. When the phone comes back, the script connects
   again.
@@ -61,9 +69,16 @@ launchers.
 
 The script puts the themes that it makes for a phone in
 `~/.config/omarchy/themes/<app>-<name>`. A `phonesync.json` file in each
-theme tells which phone app and theme it came from. The background is 1920
-by 1080 pixels, and the wallpaper tool scales it to your screen. The script
-draws the background again only when the colours change.
+theme tells which phone app and theme it came from. The script keeps the 8
+themes that you used last and deletes older ones. It never deletes a theme
+that you made yourself. The background is 1920 by 1080 pixels, and the
+wallpaper tool scales it to your screen. The script draws the background
+again only when the colours change.
+
+This version of the link protocol is version 2. Update Hyprtile or Phosphor
+on the phone too. An older launcher still works with version 1. After the
+phone and the script use version 2 one time, the two never go back to
+version 1.
 
 The pairing keys are in `~/.config/zanolink`. The `zanolink.py` tool of the
 launchers uses the same keys. The sync state is in
@@ -74,6 +89,12 @@ You can also use the script in a terminal:
 ```
 bin/phonesync pair 192.168.1.20     pair with the phone at that address
 bin/phonesync peers                 list paired phones
+```
+
+To run the tests, type this command in the folder of the plugin:
+
+```
+python3 -m unittest discover tests
 ```
 
 ## Rice with an agent

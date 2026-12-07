@@ -20,7 +20,9 @@ link menu shows. Only the Python standard library is used.
   phonesync peers             paired phones, as JSON
 
 The protocol is Link.kt in the launchers; tools/zanolink.py there speaks it
-too, and shares this identity and peer list in ~/.config/zanolink.
+too, and shares this identity and peer list in ~/.config/zanolink. Version 2
+signs the sender and a fresh nonce per line; a phone that spoke it is never
+spoken to in version 1 again.
 """
 import colorsys
 import hashlib
@@ -52,6 +54,8 @@ PAIR_TIMEOUT = 90
 TO_OMARCHY = {"catppuccin-mocha": "catppuccin"}
 FROM_OMARCHY = {v: k for k, v in TO_OMARCHY.items()}
 APPS = ("hyprtile", "phosphor")
+# Themes written from a phone that stay; older ones go (prune_phone_themes).
+KEEP_THEMES = 8
 
 
 # Link: keys, pairing, signed messages. Keep in step with Link.kt.
@@ -132,6 +136,7 @@ class Line:
                 self.s.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), value)
         self.f = self.s.makefile("rwb")
         self.lock = threading.Lock()
+        self.v, self.theirs = 1, ""  # line version and the phone's line nonce, set by Daemon.subscribe
 
     def send(self, o):
         with self.lock:
@@ -160,15 +165,26 @@ class Line:
                 pass
 
 
-def signed(key, kind, my_id, body=""):
-    ts = int(time.time() * 1000)
-    mac = hmac.new(key, f"{kind}.{ts}.{body}".encode(), hashlib.sha256).hexdigest()
-    return {"t": kind, "id": my_id, "ts": ts, "body": body, "mac": mac}
+def mac(key, kind, sender, ts, body, v=2, nonce=""):
+    """The HMAC of a message. Version 2 also signs the sender and the receiver's line nonce ("" off a line), so a
+    message cannot be sent back to its sender or played again on another line. Version 1 is for older launchers."""
+    text = f"zanolink2.{kind}.{sender}.{ts}.{nonce}.{body}" if v == 2 else f"{kind}.{ts}.{body}"
+    return hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
 
 
-def verified(key, m):
-    mac = hmac.new(key, f"{m.get('t')}.{m.get('ts')}.{m.get('body')}".encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(mac, str(m.get("mac", "")))
+def verified(key, m, sender, v, nonce=""):
+    """[m] came from [sender], signed with [key] in version [v]; on a version 2 line, over our [nonce]."""
+    if m.get("id") != sender or m.get("v", 1) != v:
+        return False
+    return hmac.compare_digest(mac(key, str(m.get("t", "")), sender, m.get("ts"), str(m.get("body", "")), v, nonce), str(m.get("mac", "")))
+
+
+def phone_time_to_ours(t, sent, now):
+    """A pick the phone made, moved to our clock. [sent] is the phone's clock when it sent the message and [now]
+    ours when it came, so clocks set apart never decide which side picked last. An echo already has a computer's time."""
+    if not t.get("echo") and t.get("changed"):
+        t["changed"] = max(0, t["changed"] - (sent - now))
+    return t
 
 
 def pair(host, port, ask):
@@ -462,18 +478,35 @@ def theme_for_phone(t):
     except OSError:
         same = False
     bg = os.path.join(d, "backgrounds", "1-phonesync.png")
-    if same and os.path.exists(bg):
-        return slug
-    with open(os.path.join(d, "colors.toml"), "w") as f:
-        f.write(text)
+    if not (same and os.path.exists(bg)):
+        with open(os.path.join(d, "colors.toml"), "w") as f:
+            f.write(text)
+        if c.get("mode") == "light":
+            open(os.path.join(d, "light.mode"), "w").close()
+        elif os.path.exists(os.path.join(d, "light.mode")):
+            os.remove(os.path.join(d, "light.mode"))
+        background(bg, c, wall)
+    # Written last on every use: its time says when this theme was last used, for prune_phone_themes.
     with open(os.path.join(d, "phonesync.json"), "w") as f:
         json.dump({"app": app, "theme": name}, f)
-    if c.get("mode") == "light":
-        open(os.path.join(d, "light.mode"), "w").close()
-    elif os.path.exists(os.path.join(d, "light.mode")):
-        os.remove(os.path.join(d, "light.mode"))
-    background(bg, c, wall)
+    prune_phone_themes(slug, current_theme())
     return slug
+
+
+def prune_phone_themes(keep, shown):
+    """Deletes the themes written from a phone that were used least lately, past the newest KEEP_THEMES.
+    Never [keep], never the theme Omarchy [shown] now, and never a theme without phonesync.json (yours)."""
+    try:
+        names = os.listdir(USER_THEMES)
+    except OSError:
+        return
+    made = []
+    for n in names:
+        mark = os.path.join(USER_THEMES, n, "phonesync.json")
+        if n not in (keep, shown) and os.path.isfile(mark):
+            made.append((os.path.getmtime(mark), n))
+    for _, n in sorted(made, reverse=True)[KEEP_THEMES - 1:]:
+        shutil.rmtree(os.path.join(USER_THEMES, n), ignore_errors=True)
 
 
 # The daemon
@@ -535,12 +568,29 @@ class Daemon:
 
     # Lines to the phones
 
-    def signed(self, key, kind, body=""):
+    def signed(self, key, kind, body="", v=2, nonce=""):
         with self.lock:
             ts = max(int(time.time() * 1000), self.last_ts + 1)
             self.last_ts = ts
-        mac = hmac.new(key, f"{kind}.{ts}.{body}".encode(), hashlib.sha256).hexdigest()
-        return {"t": kind, "id": self.id, "ts": ts, "body": body, "mac": mac}
+        return {"t": kind, "v": v, "id": self.id, "ts": ts, "body": body, "mac": mac(key, kind, self.id, ts, body, v, nonce)}
+
+    def subscribe(self, host, port, key, pid, v):
+        """Opens a line in version [v]. Returns (line, our nonce, the phone's nonce) when the phone took it,
+        else (None, its answer, None). In version 2 the phone signs its done over our nonce, so nobody else can say it."""
+        ln = Line(host, port, timeout=10)
+        try:
+            mine = secrets.token_hex(16) if v == 2 else ""
+            ln.send(self.signed(key, "sub", mine, v))
+            r = ln.recv()
+            theirs = str(r.get("body", ""))
+            if r.get("t") == "done" and (v == 1 or (verified(key, r, pid, 2, mine) and re.fullmatch(r"[0-9a-f]{32}", theirs))):
+                ln.v, ln.theirs = v, theirs if v == 2 else ""
+                return ln, mine, ln.theirs
+        except BaseException:
+            ln.close()
+            raise
+        ln.close()
+        return None, r.get("t"), None
 
     def keep_all(self):
         for pid in load("peers.json", {}):
@@ -573,18 +623,24 @@ class Daemon:
             return
         host, _, port = addr.rpartition(":")
         key = bytes.fromhex(p["key"])
-        ln = Line(host, int(port), timeout=10)
+        # Version 2 first. A phone that never spoke it may run an older launcher, so after its no it gets version 1;
+        # once it spoke version 2 it never gets version 1 again, so a stranger saying no cannot step us down.
+        pinned = p.get("v") == 2
+        ln, mine, _ = self.subscribe(host, int(port), key, pid, 2)
+        if not ln and not pinned and mine == "denied":
+            ln, mine, _ = self.subscribe(host, int(port), key, pid, 1)
+        if not ln:
+            self.denied[pid] = time.time()
+            return
         try:
-            ln.send(self.signed(key, "sub"))
-            if ln.recv().get("t") != "done":
-                self.denied[pid] = time.time()
-                return
             self.denied.pop(pid, None)
             ln.s.settimeout(None)
-            if p.get("addr") != addr:
+            if p.get("addr") != addr or (ln.v == 2 and not pinned):
                 peers = load("peers.json", {})
                 if pid in peers:
                     peers[pid]["addr"] = addr
+                    if ln.v == 2:
+                        peers[pid]["v"] = 2
                     save("peers.json", peers)
             with self.lock:
                 self.lines[pid] = ln
@@ -595,10 +651,12 @@ class Daemon:
                 # The phone sends what it shows right away; an older launcher does not, so send ours.
                 if not got[0]:
                     self.send(pid)
-            threading.Timer(3, fallback).start()
+            timer = threading.Timer(3, fallback)
+            timer.daemon = True
+            timer.start()
             while True:
                 m = ln.recv()
-                if m.get("t") == "theme" and m.get("id") == pid and verified(key, m):
+                if m.get("t") == "theme" and verified(key, m, pid, ln.v, mine):
                     # An old message played again on the network must not switch the theme back, not even after a restart.
                     ts = m.get("ts")
                     if not isinstance(ts, int) or isinstance(ts, bool) or ts <= self.phone_ts.get(pid, 0):
@@ -607,7 +665,8 @@ class Daemon:
                         self.phone_ts[pid] = ts
                         save("seen.json", self.phone_ts, STATE_DIR)
                     got[0] = True
-                    self.from_phone(pid, p, clean_phone_theme(json.loads(m.get("body") or "{}")))
+                    t = clean_phone_theme(json.loads(m.get("body") or "{}"))
+                    self.from_phone(pid, p, phone_time_to_ours(t, ts, int(time.time() * 1000)))
         finally:
             ln.close()
             with self.lock:
@@ -622,7 +681,7 @@ class Daemon:
         if not (t and p and ln):
             return False
         try:
-            ln.send(self.signed(bytes.fromhex(p["key"]), "theme", json.dumps(t)))
+            ln.send(self.signed(bytes.fromhex(p["key"]), "theme", json.dumps(t), ln.v, ln.theirs))
         except OSError:
             return False
         self.shows[pid] = t["theme"]
