@@ -1,57 +1,75 @@
 # Phone Sync
 
-An Omarchy shell plugin that keeps your phone's theme in step with your
-desktop, both ways. It works with the Hyprtile and Phosphor launchers for
-Android.
+Phone Sync is a plugin for the Omarchy shell. It keeps the theme on your
+phone and the theme on your computer the same, in the two directions. It
+works with the Hyprtile and Phosphor launchers for Android.
 
-- Pick a theme in Omarchy and the phone follows, in the exact colours.
-- Pick a theme on the phone and Omarchy follows. When Omarchy has a theme of
-  the same name it uses that one; otherwise it writes a full Omarchy theme
-  from the phone's colours, background included.
-- When the two were apart, the newer pick wins once they meet again.
+- When you select a theme in Omarchy, the phone gets the same colours.
+- When you select a theme on the phone, Omarchy changes to it. If Omarchy
+  has a theme with the same name, Omarchy uses that theme. If not, the plugin
+  makes a full Omarchy theme from the colours of the phone, with a background.
+- If the phone and the computer were apart, the newer selection wins when
+  they connect again.
 
-Nothing to install, no ports to open. The computer reaches out to the phone
-over your wifi; the phone is found by itself through avahi, which Omarchy
-already runs.
+You do not install other software. You do not open ports. The computer
+connects to the phone on your wifi. The plugin finds the phone with avahi,
+which Omarchy runs already.
 
 ## Install
+
+Type this command:
 
 ```
 omarchy plugin add https://github.com/Zanoshky/omarchy-phonesync.git --enable
 ```
 
-Then put "Phone Sync" on the bar from Setup > Plugins if it is not there yet.
+If "Phone Sync" is not on the bar, add it in Setup > Plugins.
 
 ## Pair a phone
 
-1. On the phone, open the link menu in Hyprtile or Phosphor and turn link on.
-2. Click the phone icon in the bar. The phone shows up under the computer's
-   name; click it to pair.
-3. Both screens show a six digit code. If they match, say pair on both.
+1. On the phone, open the link menu in Hyprtile or Phosphor.
+2. Turn on link.
+3. On the computer, click the phone icon on the bar.
+4. Find the phone below the name of the computer, and click it.
+5. Compare the six digit codes on the two screens.
+6. If the codes are the same, select pair on the phone and on the computer.
 
-If the phone does not show up (some networks block discovery), click
-"Pair by address" and type the address the phone's link menu shows.
+Some networks stop discovery. If the phone does not show, click "Pair by
+address". Then type the address that the link menu of the phone shows.
 
-From then on the theme follows on its own. A middle click on the bar icon
-sends the current theme to the phone right away.
+After you pair, the theme follows automatically. To send the current theme
+to the phone immediately, click the bar icon with the middle mouse button.
 
 ## How it works
 
-`bin/phonesync` is a small Python script (standard library only) that the
-widget runs while it is on the bar. It holds one line open to each paired
-phone and speaks the launchers' link protocol:
+The widget runs `bin/phonesync` while the widget is on the bar. This is a
+small Python script that uses only the Python standard library. It keeps one
+connection open to each paired phone, and it uses the link protocol of the
+launchers.
 
-- Pairing is an X25519 key exchange with a commitment and a six digit code
-  compared on both screens.
-- Every theme message after that is signed with the pair key and a
-  timestamp, so nobody else on the network can change your theme, and an
-  old message cannot be played again.
+- Pairing uses an X25519 key exchange, a commitment and a six digit code
+  that you compare on the two screens.
+- After you pair, the script signs each theme message with the pair key and
+  a time. Other devices on the network cannot change your theme.
+- The script refuses a message that is not newer than the last message from
+  that phone. It keeps this time when it restarts, so an old message cannot
+  change the theme again.
+- If a phone goes off the wifi, the script closes its connection in
+  approximately one minute. When the phone comes back, the script connects
+  again.
+- If you forget a phone, the script stops its connection immediately.
 
-Themes it writes for a phone live in `~/.config/omarchy/themes/<app>-<name>`
-with a `phonesync.json` that says where they came from. The pairing keys are
-in `~/.config/zanolink`, shared with the launchers' `zanolink.py` tool.
+The script puts the themes that it makes for a phone in
+`~/.config/omarchy/themes/<app>-<name>`. A `phonesync.json` file in each
+theme tells which phone app and theme it came from. The background is 1920
+by 1080 pixels, and the wallpaper tool scales it to your screen. The script
+draws the background again only when the colours change.
 
-You can also use the script from a terminal:
+The pairing keys are in `~/.config/zanolink`. The `zanolink.py` tool of the
+launchers uses the same keys. The sync state is in
+`~/.local/state/phonesync`.
+
+You can also use the script in a terminal:
 
 ```
 bin/phonesync pair 192.168.1.20     pair with the phone at that address
@@ -60,16 +78,22 @@ bin/phonesync peers                 list paired phones
 
 ## Rice with an agent
 
-`skills/phone-rice` is an agent skill (a `SKILL.md` folder) for coding agents
-that can run commands. Copy that folder into your agent's skills folder, then
-ask for a rice in plain words, like "a synthwave theme with a pink to cyan
-border". The agent writes a full Omarchy theme, checks its contrast and
-switches to it, and Phone Sync sends it to your phone. Pair the phone first.
+`skills/phone-rice` is an agent skill: a folder with a `SKILL.md` file. Use
+it with a coding agent that can run commands.
+
+1. Pair the phone.
+2. Copy the folder into the skills folder of your agent.
+3. Ask for a rice in plain words, for example "a synthwave theme with a pink
+   to cyan border".
+
+The agent writes a full Omarchy theme, checks its contrast and changes to
+it. Then Phone Sync sends the theme to your phone.
 
 ## Privacy
 
-Everything stays on your local network. The plugin sends theme names and
-colours to phones you paired, and nothing anywhere else.
+All data stays on your local network. The plugin sends theme names and
+colours only to the phones that you paired. It sends nothing to other
+places.
 
 ## License
 

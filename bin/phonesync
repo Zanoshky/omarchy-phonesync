@@ -93,17 +93,17 @@ def sha(b):
     return hashlib.sha256(b).digest()
 
 
-def load(name, default):
+def load(name, default, folder=CONF):
     try:
-        with open(os.path.join(CONF, name)) as f:
+        with open(os.path.join(folder, name)) as f:
             return json.load(f)
     except (OSError, ValueError):
         return default
 
 
-def save(name, data):
-    os.makedirs(CONF, mode=0o700, exist_ok=True)
-    path = os.path.join(CONF, name)
+def save(name, data, folder=CONF):
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, name)
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -125,6 +125,11 @@ class Line:
     def __init__(self, host, port, timeout=PAIR_TIMEOUT + 5):
         self.s = socket.create_connection((host, port), timeout=5)
         self.s.settimeout(timeout)
+        # A phone that leaves the wifi never closes the line; keepalive ends it within about a minute.
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, opt):
+                self.s.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), value)
         self.f = self.s.makefile("rwb")
         self.lock = threading.Lock()
 
@@ -137,9 +142,17 @@ class Line:
         line = self.f.readline(1 << 20)
         if not line:
             raise ConnectionError("the phone closed the line")
-        return json.loads(line)
+        m = json.loads(line)
+        if not isinstance(m, dict):
+            raise ValueError("the phone sent a bad line")
+        return m
 
     def close(self):
+        # shutdown wakes a thread that waits in recv on this line; close alone does not on Linux.
+        try:
+            self.s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         for c in (self.f, self.s):
             try:
                 c.close()
@@ -168,8 +181,8 @@ def pair(host, port, ask):
         h = ln.recv()
         if h.get("t") == "busy":
             raise ValueError("the phone is busy with another pair prompt, try again in a few seconds")
-        their = bytes.fromhex(h.get("pub", ""))
-        their_nonce = bytes.fromhex(h.get("nonce", ""))
+        their = bytes.fromhex(str(h.get("pub", "")))
+        their_nonce = bytes.fromhex(str(h.get("nonce", "")))
         if len(their) != 32 or len(their_nonce) != 16:
             raise ValueError("the phone sent a bad hello")
         ln.send({"t": "reveal", "pub": pub.hex(), "nonce": nonce.hex()})
@@ -339,33 +352,43 @@ def colors_from_phone(t):
     return c
 
 
-def write_png(path, w, h, pixel):
-    rows = bytearray()
-    for y in range(h):
-        rows.append(0)
-        for x in range(w):
-            rows.extend(pixel(x, y))
+def write_png(path, w, h, rows):
+    """An 8 bit RGB PNG from raw rows: each row is a 0 filter byte, then w pixels."""
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
 
 
 def background(path, c, wall):
-    """A quiet backdrop in the theme's colours: a diagonal fade with a soft glow of the accent.
-    Drawn at 4K so it stays sharp on big screens, with a little dither so the fade does not band."""
-    w, h = 3840, 2160
+    """A quiet backdrop in the theme's colours: a diagonal fade with a soft glow of the accent,
+    and a little dither so the fade does not band. Drawn at 1080p: the fade has no fine detail,
+    so the wallpaper tool scales it to 4K clean, and it takes a quarter of the time of 4K."""
+    w, h = 1920, 1080
     a, b = hx(wall[0] if wall else c["darker_background"]), hx(wall[1] if len(wall) > 1 else c["background"])
     g = hx(c["accent"])
     noise = [((i * 2654435761) >> 7) % 100 / 100 for i in range(4096)]
-    def pixel(x, y):
-        t = (x / w + y / h) / 2
-        dx, dy = (x - w * 0.72) / w, (y - h * 0.3) / h
-        glow = max(0.0, 1 - (dx * dx + dy * dy) * 6) ** 2 * 0.35
-        n = noise[(x * 31 + y * 17) & 4095]
-        return bytes(int((a[i] * (1 - t) + b[i] * t) * (1 - glow) + g[i] * glow + n) for i in range(3))
-    write_png(path, w, h, pixel)
+    fx = [x / w / 2 for x in range(w)]
+    gx = [((x - w * 0.72) / w) ** 2 for x in range(w)]
+    nx = [x * 31 for x in range(w)]
+    rows = bytearray()
+    for y in range(h):
+        fy, gy, ny = y / h / 2, ((y - h * 0.3) / h) ** 2, y * 17
+        row = bytearray(w * 3 + 1)
+        i = 1
+        for x in range(w):
+            t = fx[x] + fy
+            q = 1 - (gx[x] + gy) * 6
+            glow = q * q * 0.35 if q > 0 else 0.0
+            u, v = (1 - t) * (1 - glow), t * (1 - glow)
+            n = noise[(nx[x] + ny) & 4095]
+            row[i] = int(a[0] * u + b[0] * v + g[0] * glow + n)
+            row[i + 1] = int(a[1] * u + b[1] * v + g[1] * glow + n)
+            row[i + 2] = int(a[2] * u + b[2] * v + g[2] * glow + n)
+            i += 3
+        rows += row
+    write_png(path, w, h, rows)
 
 
 COLOR_KEYS = ("bg", "fg", "accent", "dim", "warn", "urgent", "sun", "bright", "surface", "inactive", "faint")
@@ -422,13 +445,16 @@ def theme_for_phone(t):
     if name.startswith("omarchy-"):
         name = name[len("omarchy-"):]
     twin = TO_OMARCHY.get(name, name)
-    if twin and theme_dir(twin) and not os.path.exists(os.path.join(theme_dir(twin), "phonesync.json")):
+    # Only a plain folder name can be a twin: never "." or "..".
+    if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", twin) and theme_dir(twin) and not os.path.exists(os.path.join(theme_dir(twin), "phonesync.json")):
         return twin
     slug = re.sub(r"[^a-z0-9-]", "-", f"{app}-{name or 'theme'}")[:40]
     d = os.path.join(USER_THEMES, slug)
     os.makedirs(os.path.join(d, "backgrounds"), exist_ok=True)
     c = colors_from_phone(t)
-    text = f"# Written by phonesync from {app} theme {name}. It is rewritten when that theme changes on the phone.\n"
+    wall = t.get("wall") or []
+    # The backdrop colours are in the header, so a change to them alone also redraws the background.
+    text = f"# Written by phonesync from {app} theme {name}, backdrop {' '.join(wall) or 'from its colours'}. It is rewritten when that theme changes on the phone.\n"
     text += "".join(f'{k} = "{v}"\n' for k, v in c.items())
     try:
         with open(os.path.join(d, "colors.toml")) as f:
@@ -446,7 +472,7 @@ def theme_for_phone(t):
         open(os.path.join(d, "light.mode"), "w").close()
     elif os.path.exists(os.path.join(d, "light.mode")):
         os.remove(os.path.join(d, "light.mode"))
-    background(bg, c, t.get("wall") or [])
+    background(bg, c, wall)
     return slug
 
 
@@ -475,15 +501,9 @@ class Daemon:
         self.status = ""
         self.last = None
         self.last_ts = 0
-        self.phone_ts = {}     # peer id -> newest message time taken from that phone
+        self.phone_ts = load("seen.json", {}, STATE_DIR)  # peer id -> newest message time taken from that phone
         self.scan_now = threading.Event()
-        os.makedirs(STATE_DIR, exist_ok=True)
-        self.ours_path = os.path.join(STATE_DIR, "ours.json")
-        try:
-            with open(self.ours_path) as f:
-                self.ours = json.load(f)
-        except (OSError, ValueError):
-            self.ours = {}
+        self.ours = load("ours.json", {}, STATE_DIR)
 
     # Reporting
 
@@ -531,68 +551,69 @@ class Daemon:
             threading.Thread(target=self.keep, args=(pid,), daemon=True).start()
 
     def keep(self, pid):
-        """One paired phone: connect, subscribe, take its themes, until it is forgotten."""
-        while True:
-            p = load("peers.json", {}).get(pid)
-            if not p:
-                break
-            f = self.found.get(pid)
-            addr = f"{f['host']}:{f['port']}" if f else p.get("addr", "")
-            if not addr or time.time() - self.denied.get(pid, 0) < 60:
-                self.scan_now.set()
-                time.sleep(10)
-                continue
-            host, _, port = addr.rpartition(":")
-            key = bytes.fromhex(p["key"])
-            ln = None
+        """One paired phone: hold a line to it until it is forgotten."""
+        while load("peers.json", {}).get(pid):
             try:
-                ln = Line(host, int(port), timeout=10)
-                ln.send(self.signed(key, "sub"))
-                if ln.recv().get("t") != "done":
-                    self.denied[pid] = time.time()
-                    self.report()
-                    continue
-                self.denied.pop(pid, None)
-                ln.s.settimeout(None)
-                if p.get("addr") != addr:
-                    peers = load("peers.json", {})
-                    if pid in peers:
-                        peers[pid]["addr"] = addr
-                        save("peers.json", peers)
-                with self.lock:
-                    self.lines[pid] = ln
-                self.report()
-                got = [False]
-                seen = [self.phone_ts.get(pid, 0)]
-
-                def fallback():
-                    # The phone sends what it shows right away; an older launcher does not, so send ours.
-                    if not got[0]:
-                        self.send(pid)
-                threading.Timer(3, fallback).start()
-                while True:
-                    m = ln.recv()
-                    if m.get("t") == "theme" and m.get("id") == pid and verified(key, m):
-                        # An old message replayed on the network must not switch the theme back.
-                        ts = m.get("ts")
-                        if not isinstance(ts, int) or isinstance(ts, bool) or ts <= seen[0]:
-                            continue
-                        seen[0] = self.phone_ts[pid] = ts
-                        got[0] = True
-                        self.from_phone(pid, p, clean_phone_theme(json.loads(m.get("body") or "{}")))
-            except (OSError, ValueError, ConnectionError):
+                self.hold(pid)
+            except Exception:
+                # A bad line from the phone or a hand edited peers.json must not stop this phone for good.
                 pass
-            finally:
-                if ln:
-                    ln.close()
-                with self.lock:
-                    if self.lines.get(pid) is ln:
-                        del self.lines[pid]
-                self.report()
             self.scan_now.set()
             time.sleep(5)
         with self.lock:
             self.keepers.discard(pid)
+
+    def hold(self, pid):
+        """Connect, subscribe and take the phone's themes until the line ends."""
+        p = load("peers.json", {})[pid]
+        f = self.found.get(pid)
+        addr = f"{f['host']}:{f['port']}" if f else p.get("addr", "")
+        if not addr or time.time() - self.denied.get(pid, 0) < 60:
+            time.sleep(5)
+            return
+        host, _, port = addr.rpartition(":")
+        key = bytes.fromhex(p["key"])
+        ln = Line(host, int(port), timeout=10)
+        try:
+            ln.send(self.signed(key, "sub"))
+            if ln.recv().get("t") != "done":
+                self.denied[pid] = time.time()
+                return
+            self.denied.pop(pid, None)
+            ln.s.settimeout(None)
+            if p.get("addr") != addr:
+                peers = load("peers.json", {})
+                if pid in peers:
+                    peers[pid]["addr"] = addr
+                    save("peers.json", peers)
+            with self.lock:
+                self.lines[pid] = ln
+            self.report()
+            got = [False]
+
+            def fallback():
+                # The phone sends what it shows right away; an older launcher does not, so send ours.
+                if not got[0]:
+                    self.send(pid)
+            threading.Timer(3, fallback).start()
+            while True:
+                m = ln.recv()
+                if m.get("t") == "theme" and m.get("id") == pid and verified(key, m):
+                    # An old message played again on the network must not switch the theme back, not even after a restart.
+                    ts = m.get("ts")
+                    if not isinstance(ts, int) or isinstance(ts, bool) or ts <= self.phone_ts.get(pid, 0):
+                        continue
+                    with self.lock:
+                        self.phone_ts[pid] = ts
+                        save("seen.json", self.phone_ts, STATE_DIR)
+                    got[0] = True
+                    self.from_phone(pid, p, clean_phone_theme(json.loads(m.get("body") or "{}")))
+        finally:
+            ln.close()
+            with self.lock:
+                if self.lines.get(pid) is ln:
+                    del self.lines[pid]
+            self.report()
 
     def send(self, pid, t=None):
         t = t or self.omarchy()
@@ -625,8 +646,7 @@ class Daemon:
 
     def save_ours(self, o):
         self.ours = o
-        with open(self.ours_path, "w") as f:
-            json.dump(o, f)
+        save("ours.json", o, STATE_DIR)
 
     def from_phone(self, pid, p, t):
         self.shows[pid] = str(t.get("theme", ""))
@@ -705,6 +725,9 @@ class Daemon:
         peers = load("peers.json", {})
         peers.pop(pid, None)
         save("peers.json", peers)
+        with self.lock:
+            if self.phone_ts.pop(pid, None) is not None:
+                save("seen.json", self.phone_ts, STATE_DIR)
         ln = self.lines.get(pid)
         if ln:
             ln.close()
@@ -758,7 +781,7 @@ class Daemon:
                 mtime = m
                 time.sleep(0.5)
                 self.desktop_switched()
-            self.report()
+                self.report()
 
 
 def parse_addr(a):
