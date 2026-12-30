@@ -25,6 +25,26 @@ omarchy plugin add https://github.com/Zanoshky/omarchy-phonesync.git --enable
 
 If "Phone Sync" is not on the bar, add it in Setup > Plugins.
 
+You need Omarchy 4.0 or later. The plugin uses only tools that Omarchy has:
+Python 3 and avahi. The launchers are on Google Play:
+[Hyprtile](https://play.google.com/store/apps/details?id=com.zanoshky.hyprtile) and
+[Phosphor](https://play.google.com/store/apps/details?id=com.zanoshky.phosphor).
+
+## Remove
+
+1. On the bar panel, forget each phone. On the phone, forget the computer in
+   the link menu.
+2. Type this command:
+
+```
+omarchy plugin remove zanoshky.phonesync
+```
+
+3. To delete the pairing keys and the sync state too, delete the folders
+   `~/.config/zanolink` and `~/.local/state/phonesync`. The themes that came
+   from a phone stay in `~/.config/omarchy/themes`, so your current theme does
+   not break. Delete them there if you do not want them.
+
 ## Pair a phone
 
 1. On the phone, open the link menu in Hyprtile or Phosphor.
