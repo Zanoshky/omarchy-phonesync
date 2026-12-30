@@ -56,6 +56,8 @@ FROM_OMARCHY = {v: k for k, v in TO_OMARCHY.items()}
 APPS = ("hyprtile", "phosphor")
 # Themes written from a phone that stay; older ones go (prune_phone_themes).
 KEEP_THEMES = 8
+# Every theme folder this script makes starts with this, so it never shares a name with a theme of yours.
+MADE = "phonesync-"
 
 
 # Link: keys, pairing, signed messages. Keep in step with Link.kt.
@@ -449,6 +451,53 @@ def clean_phone_theme(t):
     return out
 
 
+def made_name(app, name):
+    """The folder for a phone theme. The hash is of the whole name, so two names that look the same
+    after they are cut and cleaned still get two folders."""
+    words = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:30].strip("-") or "theme"
+    return f"{MADE}{app}-{words}-{hashlib.sha256(f'{app}/{name}'.encode()).hexdigest()[:10]}"
+
+
+def owned(folder, made=None):
+    """True only for a folder this script made here: its name has our prefix, it is a real folder and not
+    a link, our own list (STATE_DIR/themes.json) has it, and the mark inside carries the same random id and
+    the same folder name. A copy, a rename or a theme that only looks like ours is never owned."""
+    if not re.fullmatch(re.escape(MADE) + r"[a-z0-9-]+", folder or ""):
+        return False
+    d = os.path.join(USER_THEMES, folder)
+    if os.path.islink(d) or not os.path.isdir(d):
+        return False
+    made = load("themes.json", {}, STATE_DIR) if made is None else made
+    ident = made.get(folder) if isinstance(made, dict) else None
+    try:
+        with open(os.path.join(d, "phonesync.json")) as f:
+            mark = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return bool(ident) and isinstance(mark, dict) and mark.get("id") == ident and mark.get("folder") == folder
+
+
+def claim(base):
+    """(folder, id) of the theme folder for [base]: the one we own, or a new one. A folder that exists
+    and is not ours is left alone, and the next free name is taken."""
+    os.makedirs(USER_THEMES, exist_ok=True)
+    made = load("themes.json", {}, STATE_DIR)
+    if not isinstance(made, dict):
+        made = {}
+    for n in range(1, 100):
+        folder = base if n == 1 else f"{base}-{n}"
+        if owned(folder, made):
+            return folder, made[folder]
+        try:
+            os.mkdir(os.path.join(USER_THEMES, folder))  # fails when anything has this name
+        except FileExistsError:
+            continue
+        made[folder] = secrets.token_hex(16)
+        save("themes.json", made, STATE_DIR)
+        return folder, made[folder]
+    raise OSError("no free theme folder")
+
+
 def theme_for_phone(t):
     """The Omarchy theme name for a phone theme, writing one from its colours when needed."""
     name = (t.get("theme") or "").lower()
@@ -464,7 +513,7 @@ def theme_for_phone(t):
     # Only a plain folder name can be a twin: never "." or "..".
     if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", twin) and theme_dir(twin) and not os.path.exists(os.path.join(theme_dir(twin), "phonesync.json")):
         return twin
-    slug = re.sub(r"[^a-z0-9-]", "-", f"{app}-{name or 'theme'}")[:40]
+    slug, ident = claim(made_name(app, name))
     d = os.path.join(USER_THEMES, slug)
     os.makedirs(os.path.join(d, "backgrounds"), exist_ok=True)
     c = colors_from_phone(t)
@@ -488,25 +537,28 @@ def theme_for_phone(t):
         background(bg, c, wall)
     # Written last on every use: its time says when this theme was last used, for prune_phone_themes.
     with open(os.path.join(d, "phonesync.json"), "w") as f:
-        json.dump({"app": app, "theme": name}, f)
+        json.dump({"app": app, "theme": name, "folder": slug, "id": ident}, f)
     prune_phone_themes(slug, current_theme())
     return slug
 
 
 def prune_phone_themes(keep, shown):
-    """Deletes the themes written from a phone that were used least lately, past the newest KEEP_THEMES.
-    Never [keep], never the theme Omarchy [shown] now, and never a theme without phonesync.json (yours)."""
-    try:
-        names = os.listdir(USER_THEMES)
-    except OSError:
+    """Deletes the themes this script made that were used least lately, past the newest KEEP_THEMES.
+    Never [keep], never the theme Omarchy [shown] now, and never a folder that is not [owned]."""
+    listed = load("themes.json", {}, STATE_DIR)
+    if not isinstance(listed, dict):
         return
-    made = []
-    for n in names:
-        mark = os.path.join(USER_THEMES, n, "phonesync.json")
-        if n not in (keep, shown) and os.path.isfile(mark):
-            made.append((os.path.getmtime(mark), n))
-    for _, n in sorted(made, reverse=True)[KEEP_THEMES - 1:]:
+    ours = []
+    for n in list(listed):
+        if not os.path.lexists(os.path.join(USER_THEMES, n)):
+            del listed[n]
+        elif n not in (keep, shown) and owned(n, listed):
+            ours.append((os.path.getmtime(os.path.join(USER_THEMES, n, "phonesync.json")), n))
+    for _, n in sorted(ours, reverse=True)[KEEP_THEMES - 1:]:
         shutil.rmtree(os.path.join(USER_THEMES, n), ignore_errors=True)
+        if not os.path.lexists(os.path.join(USER_THEMES, n)):
+            del listed[n]
+    save("themes.json", listed, STATE_DIR)
 
 
 # The daemon

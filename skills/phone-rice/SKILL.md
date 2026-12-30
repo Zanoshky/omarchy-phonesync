@@ -89,7 +89,7 @@ or two. To send it again, middle click the phone icon on the bar.
 ## The other way round
 
 When the user picks a theme on the phone, Omarchy follows by itself. A phone
-theme with no Omarchy twin is written to `~/.config/omarchy/themes/<app>-<name>`
+theme with no Omarchy twin is written to `~/.config/omarchy/themes/phonesync-<app>-<name>-<hash>`
 with a `phonesync.json` next to it. Do not edit those by hand, because the
 next pick on the phone rewrites them. Copy one to a new name to make it yours.
 

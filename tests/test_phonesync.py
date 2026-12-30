@@ -110,10 +110,11 @@ class Cleaning(unittest.TestCase):
 class Themes(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
-        self.saved = {k: getattr(ps, k) for k in ("USER_THEMES", "OMARCHY_PATH", "OMARCHY_STATE", "background")}
+        self.saved = {k: getattr(ps, k) for k in ("USER_THEMES", "OMARCHY_PATH", "OMARCHY_STATE", "STATE_DIR", "background")}
         ps.USER_THEMES = os.path.join(self.root, "themes")
         ps.OMARCHY_PATH = os.path.join(self.root, "omarchy")
         ps.OMARCHY_STATE = os.path.join(self.root, "state")
+        ps.STATE_DIR = os.path.join(self.root, "sync")
         os.makedirs(os.path.join(ps.OMARCHY_PATH, "themes", "nord"))
         self.drawn = []
 
@@ -136,7 +137,7 @@ class Themes(unittest.TestCase):
     def test_dots_never_become_a_twin(self):
         for name in (".", "..", "..."):
             slug = ps.theme_for_phone(self.phone(theme=name))
-            self.assertTrue(slug.startswith("hyprtile-"), slug)
+            self.assertTrue(slug.startswith("phonesync-hyprtile-"), slug)
             self.assertTrue(os.path.isfile(os.path.join(ps.USER_THEMES, slug, "colors.toml")))
 
     def test_the_background_is_drawn_only_when_it_changes(self):
@@ -145,23 +146,74 @@ class Themes(unittest.TestCase):
         ps.theme_for_phone(self.phone(wall=["#331111", "#222222"]))
         self.assertEqual(self.drawn, [["#111111", "#222222"], ["#331111", "#222222"]])
 
+    def yours(self, folder, mark=None):
+        d = os.path.join(ps.USER_THEMES, folder)
+        os.makedirs(d)
+        with open(os.path.join(d, "colors.toml"), "w") as f:
+            f.write("yours")
+        if mark is not None:
+            with open(os.path.join(d, "phonesync.json"), "w") as f:
+                json.dump(mark, f)
+        return d
+
+    def untouched(self, d):
+        with open(os.path.join(d, "colors.toml")) as f:
+            self.assertEqual(f.read(), "yours")
+
+    def test_a_folder_with_the_same_name_is_never_written(self):
+        base = ps.made_name("hyprtile", "synthwave")
+        for mark in (None, {}, {"app": "hyprtile", "theme": "synthwave"}, {"folder": base, "id": "x"}):
+            d = self.yours(base, mark)
+            slug = ps.theme_for_phone(self.phone())
+            self.assertNotEqual(slug, base)
+            self.untouched(d)
+            self.assertEqual(ps.theme_for_phone(self.phone()), slug)  # the same theme keeps its folder
+            shutil.rmtree(ps.USER_THEMES)
+
+    def test_a_theme_from_an_older_version_is_left_alone(self):
+        d = self.yours("hyprtile-synthwave", {"app": "hyprtile", "theme": "synthwave"})
+        self.assertTrue(ps.theme_for_phone(self.phone()).startswith("phonesync-"))
+        self.untouched(d)
+
+    def test_names_that_clean_to_the_same_words_do_not_collide(self):
+        long = "a" * 50
+        names = ["neon night", "neon_night", "neon.night", "neon--night", long + "1", long + "2"]
+        slugs = {ps.theme_for_phone(self.phone(theme=n)) for n in names}
+        self.assertEqual(len(slugs), len(names))
+        self.assertNotEqual(ps.theme_for_phone(self.phone()), ps.theme_for_phone(self.phone(app="phosphor")))
+
+    def test_a_link_is_never_followed(self):
+        base = ps.made_name("hyprtile", "synthwave")
+        slug = ps.theme_for_phone(self.phone())
+        self.assertEqual(slug, base)
+        away = os.path.join(self.root, "away")
+        os.rename(os.path.join(ps.USER_THEMES, base), away)
+        os.symlink(away, os.path.join(ps.USER_THEMES, base))
+        before = os.path.getmtime(os.path.join(away, "colors.toml"))
+        self.assertNotEqual(ps.theme_for_phone(self.phone(accent="#00ff00")), base)
+        self.assertEqual(os.path.getmtime(os.path.join(away, "colors.toml")), before)
+
     def test_prune_keeps_the_newest_and_never_yours(self):
-        os.makedirs(os.path.join(ps.USER_THEMES, "mine"))
-        for i in range(12):
-            d = os.path.join(ps.USER_THEMES, f"hyprtile-t{i}")
-            os.makedirs(d)
-            mark = os.path.join(d, "phonesync.json")
-            with open(mark, "w") as f:
-                json.dump({}, f)
-            os.utime(mark, (time.time() - 1000 + i, time.time() - 1000 + i))
-        ps.prune_phone_themes("hyprtile-t0", "hyprtile-t1")
-        left = sorted(os.listdir(ps.USER_THEMES))
-        self.assertIn("mine", left)
-        self.assertIn("hyprtile-t0", left)  # just used
-        self.assertIn("hyprtile-t1", left)  # Omarchy shows it
-        self.assertIn("hyprtile-t11", left)  # newest
-        self.assertNotIn("hyprtile-t2", left)  # oldest of the rest
-        self.assertEqual(len([n for n in left if n.startswith("hyprtile-")]), ps.KEEP_THEMES + 1)
+        slugs = [ps.theme_for_phone(self.phone(theme=f"t{i}")) for i in range(6)]
+        copy = os.path.join(ps.USER_THEMES, "phonesync-my-copy")
+        shutil.copytree(os.path.join(ps.USER_THEMES, slugs[0]), copy)  # a copy with our mark in it
+        mine = self.yours("mine", {})
+        shown = slugs[1]
+        ps.current_theme, keep = (lambda: shown), ps.current_theme
+        try:
+            for i, s in enumerate(slugs):
+                os.utime(os.path.join(ps.USER_THEMES, s, "phonesync.json"), (1000 + i, 1000 + i))
+            slugs += [ps.theme_for_phone(self.phone(theme=f"t{i}")) for i in range(6, 14)]
+        finally:
+            ps.current_theme = keep
+        left = os.listdir(ps.USER_THEMES)
+        self.untouched(mine)
+        self.assertTrue(os.path.isfile(os.path.join(copy, "colors.toml")))
+        self.assertIn(shown, left)  # Omarchy shows it, although it is old
+        self.assertIn(slugs[-1], left)
+        self.assertNotIn(slugs[0], left)
+        self.assertEqual(len([s for s in slugs if s in left]), ps.KEEP_THEMES + 1)
+        self.assertEqual(set(ps.load("themes.json", {}, ps.STATE_DIR)), {s for s in slugs if s in left})
 
 
 if __name__ == "__main__":

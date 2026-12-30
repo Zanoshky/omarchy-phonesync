@@ -88,10 +88,14 @@ launchers.
 - If you forget a phone, the script stops its connection immediately.
 
 The script puts the themes that it makes for a phone in
-`~/.config/omarchy/themes/<app>-<name>`. A `phonesync.json` file in each
-theme tells which phone app and theme it came from. The script keeps the 8
-themes that you used last and deletes older ones. It never deletes a theme
-that you made yourself. The background is 1920 by 1080 pixels, and the
+`~/.config/omarchy/themes/phonesync-<app>-<name>-<hash>`. No other theme uses
+this name. The script writes to a folder, or deletes it, only if it made that
+folder itself: the folder must be in the list of the script, and the
+`phonesync.json` file in it must have the same random id. If a different
+folder has the name already, the script does not touch it and uses a new
+name. The script keeps the 8 themes that you used last and deletes older ones
+of its own. Themes from version 1.1.0 and older (`<app>-<name>`) stay where
+they are. You can delete them. The background is 1920 by 1080 pixels, and the
 wallpaper tool scales it to your screen. The script draws the background
 again only when the colours change.
 
